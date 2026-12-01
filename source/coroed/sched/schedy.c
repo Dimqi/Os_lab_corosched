@@ -3,12 +3,15 @@
 #include <assert.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <threads.h>
 
 #include "coroed/api/task.h"
+#include "coroed/api/event.h"
 #include "kthread.h"
 #include "uthread.h"
 
@@ -19,6 +22,7 @@ enum {
   SCHED_WORKERS_COUNT = (size_t)(8),
   PRIORITY_LEVELS = 3,
   BOOST_INTERVAL = 64,
+  BLOCKED_POLL_NS = 1000000,
 };
 
 /**
@@ -49,6 +53,8 @@ struct task {
     /** Прямо сейчас выполняется. */
     UTHREAD_RUNNING,
 
+    UTHREAD_BLOCKED,
+
     /** Завершена, контекст будет освобожден планировщиком. */
     UTHREAD_FINISHED,
   } state;  // Текущее состояние задачи
@@ -58,6 +64,9 @@ struct task {
   size_t priority;
 
   size_t yields_left;
+
+  struct event* wait_event;
+  uint64_t wake_at;
 };
 
 struct ready_queue {
@@ -95,14 +104,15 @@ struct worker {
   mtx_t ready_lock;
   struct ready_queue ready[PRIORITY_LEVELS];
   size_t boost_epoch;
+  struct task* blocked_head;
 
   struct {
     size_t steps;     // Сколько шагов было выполнено
     size_t finished;  // Сколько задач было завершено
     size_t steals;
+    size_t blocked;
   } statistics;       // Локальная статистика работяги
 };
-
 
 static kthread_id_t kthread_ids[SCHED_WORKERS_COUNT];
 static struct worker workers[SCHED_WORKERS_COUNT];
@@ -126,6 +136,8 @@ void sched_worker_init(struct worker* worker, size_t index) {
   worker->statistics.steps = 0;
   worker->statistics.finished = 0;
   worker->statistics.steals = 0;
+  worker->statistics.blocked = 0;
+  worker->blocked_head = NULL;
   memset(worker->ready, 0, sizeof(worker->ready));
   worker->boost_epoch = 0;
   if (mtx_init(&worker->ready_lock, mtx_plain) != thrd_success) {
@@ -218,15 +230,10 @@ int sched_loop(void* argument) {
 
     sched_release(worker, task);
 
-    // Hint: где-то здесь можно было бы опросить
-    //       механизмы для неблокирующего ввода-вывода
-    //       и перевести удовлетворенные BLOCKED
-    //       потоки в RUNNABLE состояние.
   }
 
   return 0;
 }
-
 
 static void ready_push(struct ready_queue* queue, struct task* task) {
   task->next = NULL;
@@ -306,8 +313,59 @@ static void enqueue_task(struct worker* owner, struct task* task, bool is_new) {
   mtx_unlock(&work_lock);
 }
 
+static uint64_t clock_now_ms(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+    abort();
+  }
+  return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static void wake_blocked_tasks(struct worker* worker) {
+  if (worker->blocked_head == NULL) {
+    return;
+  }
+
+  uint64_t now = clock_now_ms();
+  struct task** link = &worker->blocked_head;
+  while (*link != NULL) {
+    struct task* task = *link;
+    bool ready = task->wait_event != NULL
+        ? atomic_load(&task->wait_event->is_fired)
+        : now >= task->wake_at;
+    if (!ready) {
+      link = &task->next;
+      continue;
+    }
+
+    *link = task->next;
+    task->next = NULL;
+    task->wait_event = NULL;
+    task->state = UTHREAD_RUNNABLE;
+    enqueue_task(worker, task, false);
+  }
+}
+
+static void wait_for_work(void) {
+  struct timespec until;
+  if (timespec_get(&until, TIME_UTC) != TIME_UTC) {
+    abort();
+  }
+  until.tv_nsec += BLOCKED_POLL_NS;
+  if (until.tv_nsec >= 1000000000L) {
+    ++until.tv_sec;
+    until.tv_nsec -= 1000000000L;
+  }
+
+  int status = cnd_timedwait(&ready_changed, &work_lock, &until);
+  if (status != thrd_success && status != thrd_timedout) {
+    abort();
+  }
+}
+
 static struct task* sched_acquire_next(struct worker* worker) {
   for (;;) {
+    wake_blocked_tasks(worker);
     mtx_lock(&work_lock);
     if (unfinished_tasks == 0) {
       mtx_unlock(&work_lock);
@@ -331,8 +389,8 @@ static struct task* sched_acquire_next(struct worker* worker) {
     }
 
     mtx_lock(&work_lock);
-    while (unfinished_tasks != 0 && work_generation == observed_generation) {
-      cnd_wait(&ready_changed, &work_lock);
+    if (unfinished_tasks != 0 && work_generation == observed_generation) {
+      wait_for_work();
     }
     mtx_unlock(&work_lock);
   }
@@ -350,6 +408,14 @@ static void sched_release(struct worker* worker, struct task* task) {
       cnd_broadcast(&ready_changed);
     }
     mtx_unlock(&work_lock);
+    return;
+  }
+
+  if (task->state == UTHREAD_BLOCKED) {
+
+    task->next = worker->blocked_head;
+    worker->blocked_head = task;
+    ++worker->statistics.blocked;
     return;
   }
 
@@ -375,6 +441,30 @@ void sched_finish(struct task* task) {
 
 void task_yield(struct task* caller) {
   sched_switch_to_scheduler(caller);
+}
+
+void sched_block_event(struct task* task, struct event* event) {
+  assert(task->state == UTHREAD_RUNNING);
+  if (atomic_load(&event->is_fired)) {
+    return;
+  }
+
+  task->wait_event = event;
+  task->state = UTHREAD_BLOCKED;
+  sched_switch_to_scheduler(task);
+}
+
+void sched_block_sleep(struct task* task, uint64_t milliseconds) {
+  assert(task->state == UTHREAD_RUNNING);
+  if (milliseconds == 0) {
+    return;
+  }
+
+  uint64_t now = clock_now_ms();
+  task->wait_event = NULL;
+  task->wake_at = milliseconds > UINT64_MAX - now ? UINT64_MAX : now + milliseconds;
+  task->state = UTHREAD_BLOCKED;
+  sched_switch_to_scheduler(task);
 }
 
 void task_exit(struct task* caller) {
@@ -411,6 +501,7 @@ task_t task_submit(struct task* caller, uthread_routine entry, void* argument) {
 }
 
 task_t sched_submit(uthread_routine entry, void* argument) {
+  // Стартовые задачи подаются через tasks_submit() до запуска воркеров.
   struct worker* worker = &workers[next_submit_worker];
   next_submit_worker = (next_submit_worker + 1) % SCHED_WORKERS_COUNT;
   return submit_to_worker(worker, entry, argument);
@@ -438,16 +529,19 @@ void sched_print_statistics() {
   size_t tasks_count = 0;
   size_t steps_count = 0;
   size_t steals_count = 0;
+  size_t blocked_count = 0;
   for (size_t i = 0; i < SCHED_WORKERS_COUNT; ++i) {
     struct worker* worker = &workers[i];
     tasks_count += worker->statistics.finished;
     steps_count += worker->statistics.steps;
     steals_count += worker->statistics.steals;
+    blocked_count += worker->statistics.blocked;
   }
 
   printf("|- tasks executed %zu\n", tasks_count);
   printf("|- steps done     %zu\n", steps_count);
   printf("|- tasks stolen   %zu\n", steals_count);
+  printf("|- tasks blocked  %zu\n", blocked_count);
 
   for (size_t i = 0; i < SCHED_WORKERS_COUNT; ++i) {
     struct worker* worker = &workers[i];
